@@ -13,6 +13,29 @@ The frames are raw addresses (symbolizing in-process with `dladdr`
 deadlocks against dyld's lazy loading), so `resolve.rb` symbolizes
 them offline and aggregates the log into a who-allocates table.
 
+## Why? Because of mobile phones or soft real time systems. 
+
+Crystal suffers from an inefficient Stop-The-World GC, so sometimes the ONLY 
+way to write usable code is the Zero Allocation way, or as little as possible. 
+This is almost irrelevant for Desktop & Server systems: good RAM = fast GC mark phase. 
+But for a mobile phone, this is very important. For an Android phone, 
+a GC pause is >= 8ms itself. For the same app on a desktop, it is 1-2ms.
+The budget for a frame, for example, is 16ms, so just a GC pause of 8ms eats half of the budget. 
+
+Another problem: a lot of allocations (for GUI) per frame produce a memory garbage flow. 
+It triggers the GC a lot of times per second. So we have an x^4 pain in the ass.
+
+- Allocation requires time.
+- Marking allocated objects requires a huge amount of time on slow devices.
+- Removing objects requires time too.
+- A Stop-The-World pause EATS the time budget for the next frame (frame drop).
+- Memory is busy with a useless job.
+- CPU is busy with a useless JOB.
+- More memory usage produces much longer GC spikes.
+- Bigger memory flow produces frequent GC spikes (almost throttling).
+
+So this gem's aim is to help you trace "memory leaks" and use pools and no-heap objects if possible.
+
 ## macOS
 
 ```crystal
