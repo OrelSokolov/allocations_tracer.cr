@@ -1,16 +1,18 @@
-# allocations_tracer
+# allocations_tracer - Know your allocations! 
 
-Who-allocates profiler for Crystal (Boehm GC). No configuration, no
+This is 2 phase tracer ( dump -> decrypt ) for Crystal Boehm GC.
+
+No configuration, no
 separate build: add one `require` and every `GC.malloc`,
 `GC.malloc_atomic` and `GC.realloc` — from the very first one at
-runtime init — writes a line with the size and a raw backtrace:
+runtime init — writes a line with the size and a raw backtrace ( dump ):
 
 ```
 m 24 102d3a41f 102d3a2c0 102d8c115 ...
 ```
 
 The frames are raw addresses (symbolizing in-process with `dladdr`
-deadlocks against dyld's lazy loading), so `resolve.rb` symbolizes
+deadlocks against dyld's lazy loading), so `resolve.rb` (decrypt) symbolizes
 them offline and aggregates the log into a who-allocates table.
 
 ## Why? Because of mobile phones or soft real time systems. 
