@@ -1,5 +1,6 @@
 #!/usr/bin/env ruby
-# Aggregate an allocations_tracer log (stderr of an instrumented run).
+# Aggregate an allocations_tracer log (stderr of a mac run / files dir
+# of an Android run).
 #
 # Line format (src/allocations_tracer.cr):
 #   # alloc_log load=0x<addr> slide=0x<slide>
@@ -7,11 +8,17 @@
 #   kind: m malloc · a malloc_atomic · r realloc
 #
 # Frames are raw backtrace() addresses; this script symbolizes them
-# offline with `atos -o <binary> -l <load>` (in-process dladdr
-# deadlocks against dyld's lazy loading), drops the leading GC wrapper
-# frames by symbol name, groups allocations by call-site signature
-# (kind + first 4 surviving frames) and prints them sorted by total
-# bytes.
+# offline (in-process dladdr deadlocks against dyld's lazy loading),
+# drops the leading GC wrapper frames by symbol name, groups
+# allocations by call-site signature (kind + first 4 surviving
+# frames) and prints them sorted by total bytes.
+#
+# Binary type is auto-detected:
+#   Mach-O (mac app)  → atos -o <binary> -l <load>
+#   ELF (Android .so) → llvm-symbolizer --obj=<binary> with
+#                       (addr - load) offsets — llvm-symbolizer comes
+#                       from $LLVM_SYMBOLIZER or PATH (the NDK ships
+#                       one); addr2line is the fallback
 #
 # Usage:
 #   ruby resolve.rb <log> <binary> [--top N]
@@ -39,8 +46,8 @@ def parse(log_path)
   [load_addr, entries]
 end
 
-# addr -> symbol (batched atos).
-def symbolize(binary, load_addr, addrs)
+# addr -> symbol (batched atos; Mach-O).
+def symbolize_macho(binary, load_addr, addrs)
   names = {}
   addrs.each_slice(500) do |chunk|
     lines =
@@ -60,6 +67,71 @@ def symbolize(binary, load_addr, addrs)
     end
   end
   names
+end
+
+# addr -> symbol (ELF: llvm-symbolizer, addr2line fallback). The log
+# frames are absolute runtime addresses; the .so's symbols live at
+# (addr - load). Resolves the tool ONCE via env/PATH.
+def elf_symbolizer
+  return [ENV["LLVM_SYMBOLIZER"], :llvm] if !ENV["LLVM_SYMBOLIZER"].to_s.empty?
+  %w[llvm-symbolizer addr2line].each do |cmd|
+    path = ENV["PATH"].split(File::PATH_SEPARATOR)
+      .map { |d| File.join(d, cmd) }
+      .find { |p| File.executable?(p) }
+    return [path, cmd == "llvm-symbolizer" ? :llvm : :addr2line] if path
+  end
+  nil
+end
+
+def symbolize_elf(binary, load_addr, addrs)
+  tool, kind = elf_symbolizer
+  unless tool
+    warn "warning: no llvm-symbolizer/addr2line on PATH (set LLVM_SYMBOLIZER)"
+    return {}
+  end
+  names = {}
+  addrs.each_slice(500) do |chunk|
+    offsets = chunk.map { |a| format("0x%x", Integer(a, 16) - load_addr) }
+    raw =
+      begin
+        Timeout.timeout(180) do
+          if kind == :llvm
+            Open3.capture2(tool, "--obj", binary, *offsets).first
+          else
+            Open3.capture2(tool, "-e", binary, "-f", "-C", *offsets).first
+          end
+        end
+      rescue StandardError
+        ""
+      end
+    lines = raw.to_s.split("\n")
+    if kind == :llvm
+      # per address: name \n location \n (blank separator)
+      blocks = raw.to_s.split(/\n\s*\n/)
+      chunk.each_with_index do |addr, i|
+        block = blocks[i].to_s.split("\n").map(&:strip)
+        name = block[0].to_s
+        name = "??" if name.empty?
+        names[addr] = name.split(" (in ").first.to_s.strip
+      end
+    else
+      # addr2line -f: name \n file:line pairs, no separators
+      pairs = lines
+      chunk.each_with_index do |addr, i|
+        name = pairs[2 * i].to_s.strip
+        name = "??" if name.empty?
+        names[addr] = name
+      end
+    end
+  end
+  names
+end
+
+def macho?(binary)
+  # hex, not String#== — binread is ASCII-8BIT, literals are UTF-8,
+  # and == on invalid-encoding strings is byte+encoding sensitive
+  magic = File.binread(binary, 4).to_s.unpack1("H8")
+  %w[cffaedfe cefaedfe cafebabe].include?(magic)
 end
 
 if ARGV.size < 2
@@ -82,7 +154,14 @@ if load_addr.nil?
 end
 
 uniq = entries.flat_map { |_, _, ips| ips }.uniq
-names = load_addr ? symbolize(binary, load_addr, uniq) : {}
+names =
+  if load_addr && macho?(binary)
+    symbolize_macho(binary, load_addr, uniq)
+  elsif load_addr
+    symbolize_elf(binary, load_addr, uniq)
+  else
+    {}
+  end
 
 drop_wrapper = lambda do |ips|
   ips.reject { |ip| WRAPPER_RE.match?(names[ip].to_s) }
