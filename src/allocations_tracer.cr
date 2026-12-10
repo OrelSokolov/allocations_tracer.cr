@@ -17,6 +17,12 @@
 #   the require itself); log → STDERR:
 #     ./bin/app 2>alloc.log
 #     ruby resolve.rb alloc.log bin/app
+# * Linux (`flag?(:linux)`, not android): like macOS — always on when
+#   compiled in, log → STDERR; the main module's load base comes from
+#   dladdr (PIE: load bias; non-PIE/`--static`: 0 — runtime == vaddr
+#   either way, which is exactly what resolve.rb subtracts for ELF):
+#     ./bin/app 2>alloc.log
+#     ruby resolve.rb alloc.log bin/app
 # * Android (`flag?(:android)`): the app process sees no env and its
 #   stderr goes to /dev/null, so the gate is a SYSTEM PROPERTY and
 #   the log is a FILE in the app's files dir:
@@ -43,12 +49,13 @@
 # static storage; BSS zeroes it (state 0 / lock free), values are
 # assigned on first record().
 #
-# Symbolization must NOT happen in-process — `dladdr` can deadlock
-# against dyld's lazy framework loading.
+# Symbolization must NOT happen in-process on macOS — `dladdr` can
+# deadlock against dyld's lazy framework loading. (On linux/android
+# dladdr is only used for the module BASE, never symbols.)
 #
-# Other targets (gc_none, wasm, plain linux) compile to nothing yet.
+# Other targets (gc_none, wasm, windows) compile to nothing yet.
 
-{% if (flag?(:darwin) || flag?(:android)) && !flag?(:gc_none) && !flag?(:wasm32) %}
+{% if (flag?(:darwin) || flag?(:android) || flag?(:linux)) && !flag?(:gc_none) && !flag?(:wasm32) %}
 require "crystal/tracing"
 
 module GC
@@ -179,11 +186,27 @@ module GC
             LibC.dladdr(@@buf.to_unsafe.as(Void*), pointerof(info))
             @@module_base = info.dli_fbase.address.to_u64!
             open_log
-          {% else %}
+          {% elsif flag?(:darwin) %}
             slide = LibDyld._dyld_get_image_vmaddr_slide(0)
             load = slide.to_u64! + 0x100000000_u64
             h = LibC.snprintf(@@buf.to_unsafe, LINE_CAP.to_u64!,
               "# alloc_log load=0x%llx slide=0x%llx\n".to_unsafe, load, slide.to_u64!)
+            LibC.write(2, @@buf.to_unsafe, h.to_u64!)
+          {% else %}
+            # linux (glibc/musl): the main module's load bias via
+            # dladdr on one of our own BSS statics — PIE: the bias
+            # (vaddr = addr - bias), non-PIE: l_addr = 0 (runtime ==
+            # vaddr). resolve.rb's ELF path subtracts exactly this.
+            # A `--static` build's dladdr FAILS and leaves info
+            # untouched — pre-zero the base so load=0 comes out, which
+            # is CORRECT there (static builds are ET_EXEC).
+            # dladdr/DlInfo come from the stdlib's own LibC (declaring
+            # ours would collide with its signature).
+            info = uninitialized LibC::DlInfo
+            info.dli_fbase = Pointer(Void).null
+            LibC.dladdr(@@buf.to_unsafe.as(Void*), pointerof(info))
+            h = LibC.snprintf(@@buf.to_unsafe, LINE_CAP.to_u64!,
+              "# alloc_log load=0x%llx slide=0x0\n".to_unsafe, info.dli_fbase.address.to_u64!)
             LibC.write(2, @@buf.to_unsafe, h.to_u64!)
           {% end %}
         end
@@ -243,6 +266,6 @@ module GC
   end
 end
 {% else %}
-  # No hook on other targets (yet): windows, plain linux, gc_none,
-  # wasm. The require compiles to nothing there.
+  # No hook on other targets (yet): windows, gc_none, wasm. The
+  # require compiles to nothing there.
 {% end %}

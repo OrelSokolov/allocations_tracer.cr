@@ -62,6 +62,23 @@ ruby resolve.rb alloc.log bin/app
 Always on when compiled in — the require IS the opt-in. The log goes
 to stderr, stdout stays clean.
 
+## Linux
+
+Identical to macOS — the require is the opt-in, the log goes to
+stderr, `resolve.rb` auto-detects the ELF and symbolizes it with
+`llvm-symbolizer` (or `addr2line`) from `$LLVM_SYMBOLIZER` or PATH:
+
+```
+./bin/app 2>alloc.log
+ruby resolve.rb alloc.log bin/app
+```
+
+Works for the default PIE builds and for `--static` (non-PIE) ones:
+the main module's load base is taken via `dladdr` at the first malloc
+(PIE: the load bias; `--static`: `dladdr` fails and the header falls
+back to `load=0x0`, which is correct there — runtime addresses ARE
+the ELF vaddrs).
+
 ## Android
 
 App processes see no shell env and their stderr goes to /dev/null,
@@ -112,8 +129,8 @@ inside the hook (unwinding etc.) is simply dropped.
 
 - **Boehm GC only** (the default on macOS/Linux/Windows). On
   `gc_none`/wasm targets the shard compiles to nothing.
-- Supported platforms: **macOS** and **Android**. On other targets
-  (plain linux, windows) the shard compiles to nothing (yet).
+- Supported platforms: **macOS**, **Linux** and **Android**. On other
+  targets (windows) the shard compiles to nothing (yet).
 - The redefinition overrides `# :nodoc:` stdlib methods — pinned
   against breakage by the `crystal:` version bound in shard.yml; if
   a future stdlib changes their bodies, this file must mirror it.

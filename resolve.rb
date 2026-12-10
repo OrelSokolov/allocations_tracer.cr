@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
-# Aggregate an allocations_tracer log (stderr of a mac run / files dir
-# of an Android run).
+# Aggregate an allocations_tracer log (stderr of a mac/linux run /
+# files dir of an Android run).
 #
 # Line format (src/allocations_tracer.cr):
 #   # alloc_log load=0x<addr> slide=0x<slide>
@@ -15,7 +15,8 @@
 #
 # Binary type is auto-detected:
 #   Mach-O (mac app)  → atos -o <binary> -l <load>
-#   ELF (Android .so) → llvm-symbolizer --obj=<binary> with
+#   ELF (Linux binary /
+#        Android .so) → llvm-symbolizer --obj=<binary> with
 #                       (addr - load) offsets — llvm-symbolizer comes
 #                       from $LLVM_SYMBOLIZER or PATH (the NDK ships
 #                       one); addr2line is the fallback
