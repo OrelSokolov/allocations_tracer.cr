@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
-# Aggregate an allocations_tracer log (stderr of a mac/linux run /
-# files dir of an Android run).
+# Aggregate an allocations_tracer log (stderr of a mac/linux/windows
+# run / files dir of an Android run).
 #
 # Line format (src/allocations_tracer.cr):
 #   # alloc_log load=0x<addr> slide=0x<slide>
@@ -20,6 +20,12 @@
 #                       (addr - load) offsets — llvm-symbolizer comes
 #                       from $LLVM_SYMBOLIZER or PATH (the NDK ships
 #                       one); addr2line is the fallback
+#   PE (Windows exe)  → dbghelp SymFromAddr via the Ruby stdlib
+#                       Fiddle (build the exe with `crystal build
+#                       --debug` and keep the emitted .pdb next to
+#                       it), with (addr - load) RVAs — or
+#                       llvm-symbolizer from $LLVM_SYMBOLIZER when
+#                       set (it reads PE/PDB)
 #
 # Usage:
 #   ruby resolve.rb <log> <binary> [--top N]
@@ -28,6 +34,10 @@ require "open3"
 require "timeout"
 
 WRAPPER_RE = /\A(?:\*?\s*)?(?:GC::(?:AllocLog::record|malloc|malloc_atomic|realloc)|__crystal_(?:malloc|realloc|malloc64|malloc_atomic64|realloc64))\b/.freeze
+
+# PE/COFF symbols carry the bare Crystal fun name (no GC:: prefix),
+# so the wrapper frames match by exact name there.
+WRAPPER_RE_PE = /\A(?:\*?\s*)?(?:record|malloc|malloc_atomic|realloc|__crystal_(?:malloc|realloc|malloc64|malloc_atomic64|realloc64))\z/.freeze
 
 def parse(log_path)
   load_addr = nil
@@ -135,6 +145,92 @@ def macho?(binary)
   %w[cffaedfe cefaedfe cafebabe].include?(magic)
 end
 
+def pe?(binary)
+  head = File.binread(binary, 4096).to_s
+  return false if head.bytesize < 64
+  return false unless head.unpack1("v") == 0x5A4D # "MZ"
+  off = head.unpack1("x60V") # e_lfanew
+  return false if off.nil? || off <= 0 || off + 4 > head.bytesize
+  head[off, 4] == "PE\x00\x00".b
+end
+
+# addr -> symbol (PE: dbghelp's SymFromAddr through the Ruby stdlib
+# Fiddle — no external tools needed). The log frames are absolute
+# runtime addresses; PE symbols live at (addr - load) RVAs, so the
+# module is loaded at an arbitrary dbghelp base and looked up at
+# base + RVA. dbghelp finds the PDB next to the exe (or via the RSDS
+# path record) — build with `crystal build --debug` (a default build
+# writes no PDB). Runs in the
+# RUBY process, never in the traced app.
+def symbolize_pe(binary, load_addr, addrs)
+  return symbolize_elf(binary, load_addr, addrs) unless ENV["LLVM_SYMBOLIZER"].to_s.empty?
+
+  require "fiddle"
+  kernel32 = Fiddle.dlopen("kernel32")
+  dbghelp = Fiddle.dlopen("dbghelp")
+  u64 = Fiddle::TYPE_LONG_LONG # DWORD64: values stay < 2**63
+  handle_t = Fiddle::TYPE_INTPTR_T
+  sym_initialize = Fiddle::Function.new(dbghelp["SymInitialize"],
+    [handle_t, Fiddle::TYPE_VOIDP, Fiddle::TYPE_INT], Fiddle::TYPE_INT)
+  sym_load_module = Fiddle::Function.new(dbghelp["SymLoadModuleEx"],
+    [handle_t, handle_t, Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, u64,
+     Fiddle::TYPE_INT, Fiddle::TYPE_VOIDP, Fiddle::TYPE_INT], u64)
+  sym_from_addr = Fiddle::Function.new(dbghelp["SymFromAddr"],
+    [handle_t, u64, Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP], Fiddle::TYPE_INT)
+  sym_cleanup = Fiddle::Function.new(dbghelp["SymCleanup"],
+    [handle_t], Fiddle::TYPE_INT)
+  get_current_process = Fiddle::Function.new(kernel32["GetCurrentProcess"],
+    [], handle_t)
+
+  process = get_current_process.call
+  if sym_initialize.call(process, nil, 0) == 0
+    warn "warning: SymInitialize failed"
+    return {}
+  end
+
+  begin
+    # base 0: dbghelp picks one and returns it; RVA = addr - load.
+    base = sym_load_module.call(process, 0, binary, nil, 0, 0, nil, 0)
+    if base == 0
+      warn "warning: SymLoadModuleEx failed for #{binary} (pdb next to it?)"
+      return {}
+    end
+
+    name_cap = 1024
+    # sizeof(SYMBOL_INFO) on x64 (Name[1] included, padded to 8):
+    # SizeOfStruct@0, ModBase@32, Address@56, Tag@72, NameLen@76,
+    # MaxNameLen@80, Name@84.
+    size_of_struct = 88
+    buf = Fiddle::Pointer.malloc(size_of_struct + name_cap)
+    buf[0, size_of_struct + name_cap] = "\0".b * (size_of_struct + name_cap)
+    buf[0, 4] = [size_of_struct].pack("V") # SizeOfStruct
+    buf[80, 4] = [name_cap].pack("V")      # MaxNameLen
+
+    names = {}
+    addrs.each do |addr|
+      next names[addr] = "??" if load_addr.nil?
+
+      rva = Integer(addr, 16) - load_addr
+      if rva < 0 || sym_from_addr.call(process, base + rva, nil, buf) == 0
+        names[addr] = "??"
+        next
+      end
+      # Name is NameLen chars at 84; the buffer is reused per frame,
+      # so the tail of a previous, longer name may survive — cut by
+      # NameLen, not by the NUL.
+      name_len = buf[76, 4].unpack1("V")
+      name = name_len > 0 ? buf[84, name_len].to_s : ""
+      names[addr] = name.empty? ? "??" : name
+    end
+    names
+  ensure
+    sym_cleanup.call(process)
+  end
+rescue StandardError => e
+  warn "warning: dbghelp unavailable (#{e.message}) — trying llvm-symbolizer"
+  symbolize_elf(binary, load_addr, addrs)
+end
+
 if ARGV.size < 2
   warn "usage: ruby resolve.rb <log> <binary> [--top N]"
   exit 1
@@ -154,10 +250,17 @@ if load_addr.nil?
   puts "warning: no load header — names unavailable, grouping on raw ips"
 end
 
+def pe_wrapper?(binary)
+  # bare fun names (no GC:: prefix) — see WRAPPER_RE_PE
+  defined?(@pe_wrapper) ? @pe_wrapper : @pe_wrapper = pe?(binary)
+end
+
 uniq = entries.flat_map { |_, _, ips| ips }.uniq
 names =
   if load_addr && macho?(binary)
     symbolize_macho(binary, load_addr, uniq)
+  elsif load_addr && pe?(binary)
+    symbolize_pe(binary, load_addr, uniq)
   elsif load_addr
     symbolize_elf(binary, load_addr, uniq)
   else
@@ -165,7 +268,8 @@ names =
   end
 
 drop_wrapper = lambda do |ips|
-  ips.reject { |ip| WRAPPER_RE.match?(names[ip].to_s) }
+  re = pe_wrapper?(binary) ? WRAPPER_RE_PE : WRAPPER_RE
+  ips.reject { |ip| re.match?(names[ip].to_s) }
 end
 
 groups = Hash.new { |h, k| h[k] = [0, 0] } # sig -> [count, bytes]

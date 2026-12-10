@@ -79,6 +79,24 @@ the main module's load base is taken via `dladdr` at the first malloc
 back to `load=0x0`, which is correct there — runtime addresses ARE
 the ELF vaddrs).
 
+## Windows
+
+Identical to macOS/Linux — the require is the opt-in and the log goes
+to stderr (via `GetStdHandle`/`WriteFile`). The backtrace comes from
+`RtlCaptureStackBackTrace` (kernel32) and the EXE's load base from
+`GetModuleHandleEx` — an EXE's HMODULE is its load base. `resolve.rb`
+auto-detects the PE and symbolizes the `(addr - load)` RVAs with
+dbghelp (`SymFromAddr`, driven through the Ruby stdlib Fiddle — no
+external tools needed). Build with `--debug` so a `.pdb` lands next to
+the exe — a default build writes no PDB and names come out as `??`.
+With `$LLVM_SYMBOLIZER` set, llvm-symbolizer is used instead (it reads
+PE/PDB too):
+
+```
+.\bin\app.exe 2>alloc.log
+ruby resolve.rb alloc.log bin\app.exe
+```
+
 ## Android
 
 App processes see no shell env and their stderr goes to /dev/null,
@@ -129,8 +147,9 @@ inside the hook (unwinding etc.) is simply dropped.
 
 - **Boehm GC only** (the default on macOS/Linux/Windows). On
   `gc_none`/wasm targets the shard compiles to nothing.
-- Supported platforms: **macOS**, **Linux** and **Android**. On other
-  targets (windows) the shard compiles to nothing (yet).
+- Supported platforms: **macOS**, **Linux**, **Android** and
+  **Windows**. On other targets (e.g. wasm) the shard compiles to
+  nothing.
 - The redefinition overrides `# :nodoc:` stdlib methods — pinned
   against breakage by the `crystal:` version bound in shard.yml; if
   a future stdlib changes their bodies, this file must mirror it.

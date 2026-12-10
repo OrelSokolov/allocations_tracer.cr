@@ -1,13 +1,13 @@
 name: allocations_tracer
-version: 0.3.0
+version: 0.4.0
 authors:
   - Oleg Orlov <orelcokolov@gmail.com>
 description: |
   Who-allocates profiler for Crystal (Boehm GC). One require — every
   GC.malloc/malloc_atomic/realloc logs kind, size and a raw backtrace
   to stderr; resolve.rb symbolizes the frames offline (atos on macOS,
-  llvm-symbolizer on Linux/Android) and aggregates them into a
-  "who allocates, how much" table.
+  llvm-symbolizer on Linux/Android, dbghelp on Windows) and aggregates
+  them into a "who allocates, how much" table.
 license: MIT
 crystal: ">= 1.11.0"
 

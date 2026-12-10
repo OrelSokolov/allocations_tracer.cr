@@ -33,6 +33,18 @@
 #   runtime from /proc/self/cmdline. Symbolize with the .so from the
 #   APK: resolve.rb auto-detects ELF and calls llvm-symbolizer
 #   (LLVM_SYMBOLIZER env or PATH; the NDK ships one).
+# * Windows (`flag?(:windows)`): like macOS/Linux — always on when
+#   compiled in, log → STDERR. The backtrace comes from kernel32's
+#   RtlCaptureStackBackTrace and the EXE's load base from
+#   GetModuleHandleEx (an EXE's HMODULE IS its load base); the log is
+#   written with GetStdHandle/WriteFile (ucrt's `write` is `_write`
+#   with a different signature). resolve.rb auto-detects the PE and
+#   symbolizes the (addr - load) RVAs with dbghelp (SymFromAddr via
+#   Ruby's stdlib Fiddle — needs the .pdb `crystal build --debug`
+#   emits next to the exe; a default build writes no PDB), or
+#   llvm-symbolizer from $LLVM_SYMBOLIZER:
+#     .\bin\app.exe 2>alloc.log
+#     ruby resolve.rb alloc.log bin\app.exe
 #
 # How the hook works: Crystal funnels every allocation through the GC
 # module methods (the stdlib `__crystal_malloc*` funs call them), so
@@ -51,11 +63,13 @@
 #
 # Symbolization must NOT happen in-process on macOS — `dladdr` can
 # deadlock against dyld's lazy framework loading. (On linux/android
-# dladdr is only used for the module BASE, never symbols.)
+# dladdr is only used for the module BASE, never symbols. On Windows
+# there is no in-process symbolization either — dbghelp runs in the
+# Ruby resolver process, not the traced app.)
 #
-# Other targets (gc_none, wasm, windows) compile to nothing yet.
+# Other targets (gc_none, wasm) compile to nothing yet.
 
-{% if (flag?(:darwin) || flag?(:android) || flag?(:linux)) && !flag?(:gc_none) && !flag?(:wasm32) %}
+{% if (flag?(:darwin) || flag?(:android) || flag?(:linux) || flag?(:windows)) && !flag?(:gc_none) && !flag?(:wasm32) %}
 require "crystal/tracing"
 
 module GC
@@ -72,9 +86,29 @@ module GC
     @@buf = uninitialized StaticArray(UInt8, LINE_CAP)
     @@locked = uninitialized Atomic(Bool)
 
-    lib LibBt
-      fun backtrace(buffer : Pointer(Void)*, size : Int32) : Int32
-    end
+    {% unless flag?(:windows) %}
+      lib LibBt
+        fun backtrace(buffer : Pointer(Void)*, size : Int32) : Int32
+      end
+    {% end %}
+
+    {% if flag?(:windows) %}
+      # Windows API for the hook. WriteFile/GetStdHandle/STD_ERROR_HANDLE
+      # come from the stdlib's own LibC (winnt.h's CaptureStackBackTrace
+      # macro — this kernel32 export — and GetModuleHandleEx are NOT
+      # declared there). Funs collide by NAME across libs, so this is
+      # GetModuleHandleEx**A** to dodge the stdlib's W variant: under
+      # FROM_ADDRESS the "name" is an address, so the A/W letter is
+      # irrelevant.
+      @[Link("kernel32")]
+      lib LibWin
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS       = 0x00000004_u32
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT = 0x00000002_u32
+
+        fun RtlCaptureStackBackTrace(frames_to_skip : UInt32, frames_to_capture : UInt32, back_trace : Pointer(Void)*, hash : UInt32*) : UInt32
+        fun GetModuleHandleExA(flags : UInt32, module_name : UInt8*, module_handle : Void**) : Int32
+      end
+    {% end %}
 
     {% if flag?(:darwin) %}
       lib LibDyld
@@ -161,6 +195,27 @@ module GC
       end
     {% end %}
 
+    {% if flag?(:windows) %}
+      # stderr handle, fetched once at arm time; BSS null before.
+      # NO initializer (the once-in-malloc deadlock): BSS zeroes it.
+      @@err = uninitialized LibC::HANDLE
+
+      # stderr via the WinAPI: GetStdHandle once, then WriteFile —
+      # allocation-free, works both redirected (`app 2>alloc.log`)
+      # and on a console (ConDrv handles accept WriteFile). These
+      # funs come from the stdlib's LibC (io's win32 file descriptor
+      # loads those headers).
+      private def self.write_stderr(buf : UInt8*, len : Int32) : Nil
+        if @@err.null?
+          @@err = LibC.GetStdHandle(LibC::STD_ERROR_HANDLE)
+          # NULL (no stderr) or INVALID_HANDLE_VALUE (-1): give up.
+          return if @@err.null? || @@err.address == 0xFFFF_FFFF_FFFF_FFFF_u64
+        end
+        written = uninitialized LibC::DWORD
+        LibC.WriteFile(@@err, buf, len.to_u32!, pointerof(written), nil)
+      end
+    {% end %}
+
     def self.record(kind : Char, size : LibC::SizeT) : Nil
       _, ok = @@locked.compare_and_set(false, true, :acquire, :relaxed)
       return unless ok
@@ -192,6 +247,24 @@ module GC
             h = LibC.snprintf(@@buf.to_unsafe, LINE_CAP.to_u64!,
               "# alloc_log load=0x%llx slide=0x%llx\n".to_unsafe, load, slide.to_u64!)
             LibC.write(2, @@buf.to_unsafe, h.to_u64!)
+          {% elsif flag?(:windows) %}
+            # windows (PE): the module's load base == the HMODULE that
+            # owns one of our own statics (GetModuleHandleEx
+            # FROM_ADDRESS + UNCHANGED_REFCOUNT: no refcount bump, so
+            # nothing to release). resolve.rb's PE path feeds
+            # (addr - load) RVAs to dbghelp / llvm-symbolizer.
+            hmod = Pointer(Void).null
+            if LibWin.GetModuleHandleExA(
+                 LibWin::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                   LibWin::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                 @@buf.to_unsafe, pointerof(hmod)) != 0
+              load = hmod.address.to_u64!
+            else
+              load = 0_u64
+            end
+            h = LibC.snprintf(@@buf.to_unsafe, LINE_CAP.to_u64!,
+              "# alloc_log load=0x%llx slide=0x0\n".to_unsafe, load)
+            write_stderr(@@buf.to_unsafe, h)
           {% else %}
             # linux (glibc/musl): the main module's load bias via
             # dladdr on one of our own BSS statics — PIE: the bias
@@ -211,7 +284,11 @@ module GC
           {% end %}
         end
         return if @@lines >= MAX_LINES
-        n = LibBt.backtrace(@@frames.to_unsafe, MAX_FRAMES)
+        n = {% if flag?(:windows) %}
+              LibWin.RtlCaptureStackBackTrace(0, MAX_FRAMES, @@frames.to_unsafe, nil).to_i32!
+            {% else %}
+              LibBt.backtrace(@@frames.to_unsafe, MAX_FRAMES)
+            {% end %}
         p = LibC.snprintf(@@buf.to_unsafe, LINE_CAP.to_u64!,
           "%c %llu ".to_unsafe, kind.ord, size.to_u64!)
         i = 0
@@ -226,6 +303,8 @@ module GC
         {% if flag?(:android) %}
           open_log unless @@out
           LibF.fwrite(@@buf.to_unsafe, 1, p.to_u32!, @@out) if @@out
+        {% elsif flag?(:windows) %}
+          write_stderr(@@buf.to_unsafe, p)
         {% else %}
           LibC.write(2, @@buf.to_unsafe, p.to_u64!)
         {% end %}
@@ -266,6 +345,6 @@ module GC
   end
 end
 {% else %}
-  # No hook on other targets (yet): windows, gc_none, wasm. The
-  # require compiles to nothing there.
+  # No hook on other targets (yet): gc_none, wasm. The require
+  # compiles to nothing there.
 {% end %}
